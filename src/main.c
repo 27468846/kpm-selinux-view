@@ -1,11 +1,13 @@
 /*
- * selinux-view.kpm v1.1.0
+ * selinux-view.kpm v1.2.0
  *
  * 把 selinuxfs 的几次 openat 重定向到一份可读镜像：
  * 「读不到」变成「读到真实值」。不改策略，不伪造内容。
  *
  * 1.1.0 起支持 uid=all（全部应用进程，uid >= 10000）与 uid=a,b,c 列表，
  * 并且只处理只读打开、先比 15 字节前缀再比全长，尽量压低热路径开销。
+ * 1.2.0 起模块自己在 init 里抄镜像（kallsyms 取 filp_open/kernel_read/
+ * kernel_write），不再需要外部 prep.sh。
  *
  * 构建：make KP_DIR=/path/to/KernelPatch TARGET_COMPILE=aarch64-linux-gnu-
  */
@@ -15,14 +17,15 @@
 #include <hook.h>
 #include <syscall.h>
 #include <kputils.h>
+#include <kallsyms.h>
 #include <linux/printk.h>
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("selinux-view");
-KPM_VERSION("1.1.0");
+KPM_VERSION("1.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Doubao");
-KPM_DESCRIPTION("redirect selinuxfs opens to a readable mirror; uid list or all app uids");
+KPM_DESCRIPTION("redirect selinuxfs opens to a self-refreshed readable mirror");
 
 #ifndef __NR_openat2
 #define __NR_openat2 437
@@ -62,6 +65,7 @@ static int g_all;
 static int g_enabled = 1;
 static int g_verbose;
 static int g_hooked;
+static int g_mirror;
 static int g_ready[ENTR_N];
 static unsigned long g_hits[ENTR_N];
 
@@ -124,6 +128,90 @@ static void recalc(void)
 
     for (i = 0; i < ENTR_N; i++)
         g_ready[i] = (build_target(t, sizeof(t), i, src_len[i]) > 0);
+}
+
+/* ---------------- 镜像自抄（kallsyms 取 VFS 符号） ----------------
+ * KPM 只能引用固定白名单符号，filp_open / kernel_read / kernel_write
+ * 不在白名单里，但提供 kallsyms_lookup_name，运行期解析后按函数指针调用。
+ */
+
+#define O_WRONLY_   00000001
+#define O_CREAT_    00000100
+#define O_TRUNC_    00001000
+
+
+static void *(*kf_open)(const char *path, int flags, unsigned short mode);
+static long (*kf_read)(void *file, void *buf, unsigned long count, long *pos);
+static long (*kf_write)(void *file, const void *buf, unsigned long count, long *pos);
+static void (*kf_fput)(void *file);
+
+static int kf_ready(void)
+{
+    if (!kf_open) {
+        kf_open = (void *)kallsyms_lookup_name ? (void *)kallsyms_lookup_name("filp_open") : 0;
+        kf_read = (void *)kallsyms_lookup_name ? (void *)kallsyms_lookup_name("kernel_read") : 0;
+        kf_write = (void *)kallsyms_lookup_name ? (void *)kallsyms_lookup_name("kernel_write") : 0;
+        kf_fput = (void *)kallsyms_lookup_name ? (void *)kallsyms_lookup_name("fput") : 0;
+    }
+    return kf_open && kf_read && kf_write && kf_fput;
+}
+
+static int kf_is_err(void *p)
+{
+    return (unsigned long)p >= (unsigned long)-4095UL;
+}
+
+static int read_file(const char *path, char *buf, int cap)
+{
+    void *f;
+    long n, pos = 0;
+
+    if (!kf_ready())
+        return -1;
+    f = kf_open(path, 0, 0);
+    if (!f || kf_is_err(f))
+        return -1;
+    n = kf_read(f, buf, (unsigned long)cap, &pos);
+    kf_fput(f);
+    if (n <= 0 || n > (long)cap)
+        return -1;
+    return (int)n;
+}
+
+static int write_file(const char *path, const char *buf, int n)
+{
+    void *f;
+    long w, pos = 0;
+
+    if (!kf_ready())
+        return -1;
+    f = kf_open(path, O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0644);
+    if (!f || kf_is_err(f))
+        return -1;
+    w = kf_write(f, buf, (unsigned long)n, &pos);
+    kf_fput(f);
+    return (w == (long)n) ? 0 : -1;
+}
+
+/* 把四条小文件的当前真实值抄进镜像；policy 太大，留给外部手动放 */
+static int refresh_mirror(void)
+{
+    char val[64];
+    char path[PATH_MAX_];
+    int i, n, ok = 0;
+
+    recalc();
+    for (i = 0; i < 4; i++) {
+        n = read_file(src_path[i], val, sizeof(val) - 1);
+        if (n <= 0)
+            continue;
+        val[n] = 0;
+        if (build_target(path, sizeof(path), i, src_len[i]) <= 0)
+            continue;
+        if (write_file(path, val, n) == 0)
+            ok++;
+    }
+    return ok;
 }
 
 /* ---------------- 门控 ---------------- */
@@ -379,11 +467,15 @@ static long sv_init(const char *args, const char *event, void *__user reserved)
     if (args && args[0])
         parse_args(args);
 
+    /* 装载即抄一份新鲜镜像，不用外部脚本 */
+    g_mirror = refresh_mirror();
+
     hook_all();
 
     if (g_verbose)
-        pr_info("selinux-view: v1.1.0 hooked=%d uid=%s dir=%s event=%s\n",
-                g_hooked, g_all ? "all(app)" : (g_nuid ? "list" : "none"), g_dir,
+        pr_info("selinux-view: v1.2.0 hooked=%d mirror=%d uid=%s dir=%s event=%s\n",
+                g_hooked, g_mirror,
+                g_all ? "all(app)" : (g_nuid ? "list" : "none"), g_dir,
                 event ? event : "?");
     return 0;
 }
@@ -400,8 +492,13 @@ static long sv_ctl0(const char *args, char *__user out_msg, int outlen)
     char buf[224];
     int off = 0, i;
 
-    if (args && args[0])
-        parse_args(args);
+    if (args && args[0]) {
+        if (args[0] == 'r' && args[1] == 'e' && args[2] == 'f') {
+            g_mirror = refresh_mirror();
+        } else {
+            parse_args(args);
+        }
+    }
 
     off = ap_str(buf, off, g_enabled ? "on uid=" : "off uid=");
     if (g_all) {
@@ -419,6 +516,8 @@ static long sv_ctl0(const char *args, char *__user out_msg, int outlen)
     off = ap_str(buf, off, g_dir);
     off = ap_str(buf, off, " hook=");
     off = ap_num(buf, off, (unsigned long)g_hooked);
+    off = ap_str(buf, off, " mir=");
+    off = ap_num(buf, off, (unsigned long)g_mirror);
     off = ap_str(buf, off, " hit=[");
     for (i = 0; i < ENTR_N; i++) {
         off = ap_num(buf, off, g_hits[i]);
