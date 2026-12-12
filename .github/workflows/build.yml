@@ -1,0 +1,56 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch KernelPatch headers
+        run: |
+          git clone --depth=1 https://github.com/bmax121/KernelPatch /tmp/KernelPatch
+          test -f /tmp/KernelPatch/kernel/patch/include/syscall.h
+
+      - name: Toolchain
+        id: tc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          echo "prefix=aarch64-linux-gnu-" >> "$GITHUB_OUTPUT"
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Build
+        run: make KP_DIR=/tmp/KernelPatch
+        env:
+          TARGET_COMPILE: ${{ steps.tc.outputs.prefix }}
+
+      - name: Verify
+        run: |
+          ls -l selinux-view.kpm
+          sha256sum selinux-view.kpm
+          ${{ steps.tc.outputs.prefix }}readelf -h selinux-view.kpm | grep -E "Class|Type|Machine"
+          ! ${{ steps.tc.outputs.prefix }}nm -u selinux-view.kpm | grep -E "memcpy|memset|printf$"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selinux-view-kpm
+          path: selinux-view.kpm
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: selinux-view 1.0.0
+          files: selinux-view.kpm
+          generate_release_notes: true
