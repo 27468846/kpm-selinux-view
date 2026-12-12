@@ -1,8 +1,11 @@
 /*
- * selinux-view.kpm v1.0.0
+ * selinux-view.kpm v1.1.0
  *
- * 把指定 uid 对 selinuxfs 的几次 openat 重定向到一份可读镜像，
- * 让「读不到」变成「读到真实值」。不改 SELinux 策略，不伪造内容。
+ * 把 selinuxfs 的几次 openat 重定向到一份可读镜像：
+ * 「读不到」变成「读到真实值」。不改策略，不伪造内容。
+ *
+ * 1.1.0 起支持 uid=all（全部应用进程，uid >= 10000）与 uid=a,b,c 列表，
+ * 并且只处理只读打开、先比 15 字节前缀再比全长，尽量压低热路径开销。
  *
  * 构建：make KP_DIR=/path/to/KernelPatch TARGET_COMPILE=aarch64-linux-gnu-
  */
@@ -16,18 +19,21 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("selinux-view");
-KPM_VERSION("1.0.0");
+KPM_VERSION("1.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Doubao");
-KPM_DESCRIPTION("redirect selinuxfs opens of one uid to a readable mirror dir");
+KPM_DESCRIPTION("redirect selinuxfs opens to a readable mirror; uid list or all app uids");
 
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
 
-#define DIR_MAX   72
-#define PATH_MAX_ 192
-#define ENTR_N    5
+#define DIR_MAX    72
+#define PATH_MAX_  192
+#define PEEK_MAX   32   /* 最长目标路径 27 字节，32 足够一次比完 */
+#define ENTR_N     5
+#define MAX_UID    8
+#define APP_UID_MIN 10000
 
 #define likely(x)   __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
@@ -45,8 +51,14 @@ static const unsigned short src_len[ENTR_N] = { 22, 25, 27, 21, 21 };
 
 static const char *const mir_name[ENTR_N] = { ".sv0", ".sv1", ".sv2", ".sv3", ".sv4" };
 
+/* 前缀快筛：/sys/fs/selinux/ 共 15 字节 */
+static const char pref[] = "/sys/fs/selinux/";
+#define PREF_LEN 15
+
 static char g_dir[DIR_MAX] = "/data/local/tmp";
-static uid_t g_uid = (uid_t)-1;
+static uid_t g_uid[MAX_UID];
+static int g_nuid;
+static int g_all;
 static int g_enabled = 1;
 static int g_verbose;
 static int g_hooked;
@@ -65,6 +77,17 @@ static int scopy(char *d, const char *s, int cap)
     }
     d[n] = 0;
     return n;
+}
+
+static int same_head(const char *a, const char *b, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (a[i] != b[i])
+            return 0;
+    }
+    return 1;
 }
 
 /* ---------------- 目标路径 ---------------- */
@@ -103,51 +126,71 @@ static void recalc(void)
         g_ready[i] = (build_target(t, sizeof(t), i, src_len[i]) > 0);
 }
 
+/* ---------------- 门控 ---------------- */
+
+static int in_list(uid_t u)
+{
+    int i;
+
+    for (i = 0; i < g_nuid; i++) {
+        if (g_uid[i] == u)
+            return 1;
+    }
+    return 0;
+}
+
+/* uid=all 视为「所有应用进程」，系统 / root / shell 一律放过 */
+static int match_uid(void)
+{
+    uid_t u;
+
+    if (g_all) {
+        u = current_uid();
+        return u >= APP_UID_MIN;
+    }
+    if (!g_nuid)
+        return 0;
+    return in_list(current_uid());
+}
+
 /* ---------------- hook ---------------- */
 
 static void before_openat(hook_fargs4_t *args, void *udata)
 {
     const char __user *up;
-    char kbuf[PATH_MAX_];
+    char kbuf[PEEK_MAX];
     char tgt[PATH_MAX_];
     long n;
-    int i, tl;
+    int i, tl, flags;
 
     (void)udata;
 
     if (unlikely(!g_enabled))
         return;
-    if (unlikely(g_uid == (uid_t)-1))
-        return;
-    if (current_uid() != g_uid)
+    if (!match_uid())
         return;
 
     up = (const char __user *)syscall_argn(args, 1);
     if (!up)
         return;
 
-    n = compat_strncpy_from_user(kbuf, up, sizeof(kbuf) - 1);
-    if (n <= 0)
+    /* 写打开的（如改 enforce）一律放过，绝不劫持 */
+    flags = (int)syscall_argn(args, 2);
+    if ((flags & 3) != 0)
         return;
-    kbuf[n] = 0;
+
+    n = compat_strncpy_from_user(kbuf, up, PEEK_MAX - 1);
+    if (n < PREF_LEN)
+        return;
+
+    if (!same_head(kbuf, pref, PREF_LEN))
+        return;
 
     for (i = 0; i < ENTR_N; i++) {
         if ((int)n != (int)src_len[i] || !g_ready[i])
             continue;
-        if (kbuf[0] != src_path[i][0] || kbuf[1] != src_path[i][1])
+        if (!same_head(kbuf, src_path[i], (int)src_len[i]))
             continue;
-        {
-            int k, same = 1;
-
-            for (k = 2; k < (int)src_len[i]; k++) {
-                if (kbuf[k] != src_path[i][k]) {
-                    same = 0;
-                    break;
-                }
-            }
-            if (!same)
-                continue;
-        }
 
         tl = build_target(tgt, sizeof(tgt), i, (int)n);
         if (tl < 0)
@@ -197,13 +240,12 @@ static void hook_all(void)
 
 /* ---------------- 参数 ---------------- */
 
-static int parse_uid(const char *s, uid_t *out)
+static int parse_uid(const char **ps, uid_t *out)
 {
+    const char *s = *ps;
     unsigned long v = 0;
     int digits = 0;
 
-    while (*s == ' ')
-        s++;
     while (*s >= '0' && *s <= '9') {
         v = v * 10 + (unsigned long)(*s - '0');
         if (v > 9999999UL)
@@ -214,10 +256,41 @@ static int parse_uid(const char *s, uid_t *out)
     if (!digits)
         return 0;
     *out = (uid_t)v;
+    *ps = s;
     return 1;
 }
 
-/* 支持 uid=10123 dir=/data/local/tmp verbose=1 on off 混排 */
+static void uid_add(uid_t u)
+{
+    if (g_nuid >= MAX_UID || in_list(u))
+        return;
+    g_uid[g_nuid++] = u;
+}
+
+/* uid=all | uid=10123 | uid=10123,10188 */
+static void parse_uid_list(const char *p)
+{
+    g_nuid = 0;
+    g_all = 0;
+
+    if (p[0] == 'a' && p[1] == 'l' && p[2] == 'l') {
+        g_all = 1;
+        return;
+    }
+    while (*p && *p != ' ') {
+        uid_t u;
+
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (!parse_uid(&p, &u))
+            break;
+        uid_add(u);
+    }
+}
+
+/* 支持 uid=... dir=... verbose=1 on off 混排 */
 static void parse_args(const char *args)
 {
     const char *p = args;
@@ -229,12 +302,8 @@ static void parse_args(const char *args)
             break;
 
         if (p[0] == 'u' && p[1] == 'i' && p[2] == 'd' && p[3] == '=') {
-            uid_t u;
-
-            if (parse_uid(p + 4, &u))
-                g_uid = u;
-            else
-                g_uid = (uid_t)-1;
+            p += 4;
+            parse_uid_list(p);
             while (*p && *p != ' ')
                 p++;
         } else if (p[0] == 'd' && p[1] == 'i' && p[2] == 'r' && p[3] == '=') {
@@ -302,7 +371,9 @@ static long sv_init(const char *args, const char *event, void *__user reserved)
 
     g_hooked = 0;
     g_enabled = 1;
-    g_uid = (uid_t)-1;
+    g_nuid = 0;
+    /* 缺省即对全部应用进程生效，不用手写 uid */
+    g_all = 1;
     recalc();
 
     if (args && args[0])
@@ -311,8 +382,9 @@ static long sv_init(const char *args, const char *event, void *__user reserved)
     hook_all();
 
     if (g_verbose)
-        pr_info("selinux-view: v1.0.0 hooked=%d uid=%d dir=%s event=%s\n",
-                g_hooked, (int)g_uid, g_dir, event ? event : "?");
+        pr_info("selinux-view: v1.1.0 hooked=%d uid=%s dir=%s event=%s\n",
+                g_hooked, g_all ? "all(app)" : (g_nuid ? "list" : "none"), g_dir,
+                event ? event : "?");
     return 0;
 }
 
@@ -325,17 +397,24 @@ static long sv_exit(void *__user reserved)
 
 static long sv_ctl0(const char *args, char *__user out_msg, int outlen)
 {
-    char buf[192];
+    char buf[224];
     int off = 0, i;
 
     if (args && args[0])
         parse_args(args);
 
     off = ap_str(buf, off, g_enabled ? "on uid=" : "off uid=");
-    if (g_uid == (uid_t)-1)
+    if (g_all) {
+        off = ap_str(buf, off, "all(app)");
+    } else if (!g_nuid) {
         off = ap_str(buf, off, "none");
-    else
-        off = ap_num(buf, off, (unsigned long)g_uid);
+    } else {
+        for (i = 0; i < g_nuid; i++) {
+            off = ap_num(buf, off, (unsigned long)g_uid[i]);
+            if (i != g_nuid - 1)
+                buf[off++] = ',';
+        }
+    }
     off = ap_str(buf, off, " dir=");
     off = ap_str(buf, off, g_dir);
     off = ap_str(buf, off, " hook=");
